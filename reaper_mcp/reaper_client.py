@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import contextlib
 import json
 import os
@@ -180,6 +181,82 @@ def _ipc_mutex(timeout: float):
         fd.close()
 
 
+# ほかの会話が最後に命令を送ってからこの秒数がたつと、その会話のロックは切れる
+_SESSION_IDLE_SECONDS = float(os.environ.get("REAPER_MCP_SESSION_IDLE_SECONDS", "180"))
+
+
+def _pid_alive(pid: int) -> bool:
+    """プロセスが生きているか。確かめられないときは生きているとみなす。"""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        ERROR_INVALID_PARAMETER = 87
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
+        if not handle:
+            return ctypes.get_last_error() != ERROR_INVALID_PARAMETER
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _read_session_lock() -> dict | None:
+    try:
+        with open(Connection.SESSION_LOCK_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return {"pid": int(data["pid"]), "last_used": float(data["last_used"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _claim_session() -> None:
+    """この会話が REAPER を使う権利を取り、最後に使った時刻を更新する。
+
+    ほかの会話がロックを持っていて、そのプロセスが生きていて、最後の命令から
+    _SESSION_IDLE_SECONDS たっていなければ、命令を送らずに SESSION_BUSY を返す。
+    ipc.mutex の中で呼ぶこと（ほかのサーバーと同時に書き換えないため）。
+    """
+    now = time.time()
+    me = os.getpid()
+    held = _read_session_lock()
+    if held and held["pid"] != me:
+        idle = now - held["last_used"]
+        if idle < _SESSION_IDLE_SECONDS and _pid_alive(held["pid"]):
+            raise ReaperMCPError(
+                ErrorCode.SESSION_BUSY,
+                f"REAPER is in use by another conversation (reaper-mcp pid "
+                f"{held['pid']}, last used {int(idle)}s ago). Wait until it "
+                f"finishes, or until {int(_SESSION_IDLE_SECONDS)}s pass without "
+                f"its commands. Lock file: {Connection.SESSION_LOCK_FILE}",
+            )
+    tmp = Connection.SESSION_LOCK_FILE + f".{me}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"pid": me, "last_used": now}, f)
+    os.replace(tmp, Connection.SESSION_LOCK_FILE)
+
+
+def _release_session() -> None:
+    """プロセスが終わるとき、自分のロックなら消す。"""
+    held = _read_session_lock()
+    if held and held["pid"] == os.getpid():
+        with contextlib.suppress(OSError):
+            os.remove(Connection.SESSION_LOCK_FILE)
+
+
+atexit.register(_release_session)
+
+
 def _is_stale_response(resp_id, req_id: str) -> bool:
     """True if a parsed response belongs to an earlier, already-abandoned
     command rather than the one currently being awaited.
@@ -288,7 +365,13 @@ class ReaperClient:
             t_checked = time.monotonic()
             with _ipc_mutex(timeout):
                 t_locked = time.monotonic()
-                result, inner_stages = self._send_command_locked(command, timeout, **params)
+                _claim_session()
+                try:
+                    result, inner_stages = self._send_command_locked(command, timeout, **params)
+                finally:
+                    # 長い命令の最中に切れないよう、終わった時刻でも更新する
+                    with contextlib.suppress(OSError, ReaperMCPError):
+                        _claim_session()
                 t_done = time.monotonic()
             stages = {
                 "check_server": t_checked - t_start,

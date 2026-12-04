@@ -54,6 +54,9 @@ class Connection:
     # clients) can coexist safely; the second just waits its turn instead of
     # racing on the same command.json/response.json.
     IPC_MUTEX_FILE = os.path.join(IPC_DIR, "ipc.mutex")
+    # 1つの REAPER を1つの会話（reaper-mcp サーバープロセス）だけが使うためのロック。
+    # 中身は {"pid": 持ち主のPID, "last_used": 最後に命令を送った時刻}。
+    SESSION_LOCK_FILE = os.path.join(IPC_DIR, "session.lock")
     # One tiny marker file per parent client PID, holding the PID of the
     # most-recently-started server for that client. Written on startup by
     # every server; watched by every server (including itself). If a server

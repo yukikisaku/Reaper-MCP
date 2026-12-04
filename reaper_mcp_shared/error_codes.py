@@ -9,6 +9,7 @@ class ErrorCode(IntEnum):
     CONNECTION_LOST = 1003
     SEND_FAILED = 1004
     RECV_FAILED = 1005
+    SESSION_BUSY = 1006
 
     # Command errors (2000s)
     COMMAND_FAILED = 2000

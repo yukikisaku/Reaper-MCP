@@ -250,7 +250,8 @@ class ReaperClient:
             raise ReaperMCPError(
                 ErrorCode.CONNECTION_LOST,
                 "REAPER MCP server appears stale (no heartbeat). "
-                "Re-run the Lua script in REAPER.",
+                "In REAPER, run the action 'Custom: reaper_mcp_restart.lua' "
+                "(or restart REAPER).",
             )
 
     def _heartbeat_stale(self) -> bool:

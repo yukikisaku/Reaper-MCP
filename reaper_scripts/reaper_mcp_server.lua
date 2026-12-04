@@ -13,6 +13,14 @@ local lock_file
 local running = true
 local last_heartbeat = 0
 local HEARTBEAT_INTERVAL = 10 -- seconds
+-- server.lock の時刻がこれより古ければ、持ち主のサーバーは止まっているとみなす
+local LOCK_STALE_SECONDS = 25
+-- 別のサーバーに IPC フォルダーを取られていないかを確かめる間隔
+local OWNERSHIP_CHECK_INTERVAL = 1
+local server_token
+local standby = false
+local last_ownership_check = 0
+local lock_empty_since
 
 -- ============================================================
 -- Setup IPC directory
@@ -20,9 +28,14 @@ local HEARTBEAT_INTERVAL = 10 -- seconds
 
 local function setup_ipc()
   local sep = package.config:sub(1,1)
-  if sep == "\\" then
+  local instance = _G.REAPER_MCP_INSTANCE or os.getenv("REAPER_MCP_INSTANCE") or ""
+  local ipc_folder = (instance ~= "") and ("reaper_mcp_" .. instance) or "reaper_mcp"
+  local explicit_dir = _G.REAPER_MCP_IPC_DIR or os.getenv("REAPER_MCP_IPC_DIR") or ""
+  if explicit_dir ~= "" then
+    ipc_dir = explicit_dir
+  elseif sep == "\\" then
     -- Windows: %TEMP% (same thing Python's tempfile.gettempdir() returns)
-    ipc_dir = os.getenv("TEMP") .. "\\reaper_mcp"
+    ipc_dir = os.getenv("TEMP") .. "\\" .. ipc_folder
   else
     -- macOS + Linux: prefer $TMPDIR if set (macOS sets it to /var/folders/.../T/),
     -- otherwise fall back to /tmp. This MUST match Python's tempfile.gettempdir()
@@ -31,9 +44,9 @@ local function setup_ipc()
     local tmpdir = os.getenv("TMPDIR")
     if tmpdir and tmpdir ~= "" then
       if tmpdir:sub(-1) == "/" then tmpdir = tmpdir:sub(1, -2) end
-      ipc_dir = tmpdir .. "/reaper_mcp"
+      ipc_dir = tmpdir .. "/" .. ipc_folder
     else
-      ipc_dir = "/tmp/reaper_mcp"
+      ipc_dir = "/tmp/" .. ipc_folder
     end
   end
   -- Use REAPER's native directory API instead of os.execute so an
@@ -62,27 +75,110 @@ local function setup_ipc()
   response_tmp = ipc_dir .. sep .. "response.tmp"
   lock_file = ipc_dir .. sep .. "server.lock"
 
-  -- Write lock file so client knows we're alive
-  local f = io.open(lock_file, "w")
-  if f then f:write(tostring(os.time())); f:close() end
-  last_heartbeat = os.time()
-
-  -- Suppress startup dialog: IPC dir is logged in server.lock, not needed as popup
-  -- reaper.ShowConsoleMsg("ReaperMCP: Server started. IPC dir: " .. ipc_dir .. "\n")
+  -- 再起動アクション（reaper_mcp_restart.lua）が同じ IPC フォルダーで立ち上げ直せるよう、
+  -- この REAPER の設定に覚えておく（通常版と REAPER-AI は設定フォルダーが別なので混ざらない）
+  reaper.SetExtState("reaper_mcp", "instance", instance, true)
+  reaper.SetExtState("reaper_mcp", "ipc_dir", explicit_dir, true)
 end
 
 -- ============================================================
--- Heartbeat — update lock file periodically so client
--- can detect if we've crashed
+-- server.lock — 時刻とサーバーごとの token を書く。
+-- クライアントは更新時刻で生存を確かめ、サーバー同士は token で
+-- 1つの IPC フォルダーを1つのサーバーだけが使うようにする。
 -- ============================================================
+
+-- 戻り値: token, 時刻, ファイルがあるか
+local function read_lock()
+  local f = io.open(lock_file, "r")
+  if not f then return nil, nil, false end
+  local s = f:read("*a") or ""
+  f:close()
+  local ts, token = s:match("^(%d+)%s+(%S+)")
+  if not ts then ts = s:match("^(%d+)") end
+  return token, tonumber(ts), true
+end
+
+local function write_lock(now)
+  local f = io.open(lock_file, "w")
+  if f then f:write(tostring(now) .. " " .. server_token); f:close() end
+  last_heartbeat = now
+end
+
+-- 別の生きているサーバーが lock を持っているか
+local function lock_held_by_other(now)
+  local token, ts, exists = read_lock()
+  if not exists or token == server_token then return false end
+  -- 書き込みの途中（中身が空）に読んだときは、まだ持ち主がいるとみなす。
+  -- 空のまま古くなったら（書き込み中に落ちたなど）、持ち主はいないとみなす
+  if not ts then
+    lock_empty_since = lock_empty_since or now
+    return now - lock_empty_since < LOCK_STALE_SECONDS
+  end
+  lock_empty_since = nil
+  return now - ts < LOCK_STALE_SECONDS
+end
+
+local function claim_lock(now, reason)
+  standby = false
+  write_lock(now)
+  if reason then reaper.ShowConsoleMsg("ReaperMCP: " .. reason .. " IPC dir: " .. ipc_dir .. "\n") end
+end
+
+local function start_ownership(takeover)
+  math.randomseed(math.floor(reaper.time_precise() * 1000000) % 2147483647)
+  -- 同じ時刻に起動したサーバー同士でも重ならないよう、テーブルのアドレスも混ぜる
+  local addr = tostring({}):match("(%x+)$") or ""
+  server_token = string.format("%d-%s-%06d", os.time(), addr, math.random(0, 999999))
+  local now = os.time()
+  if not takeover and lock_held_by_other(now) then
+    -- 2つ目の REAPER などが同じフォルダーに割り込まないよう、今のサーバーが止まるまで待つ
+    standby = true
+    reaper.ShowConsoleMsg("ReaperMCP: another server already uses " .. ipc_dir ..
+      "; waiting until it stops.\n")
+    return
+  end
+  claim_lock(now, takeover and "Server restarted." or nil)
+end
+
+-- 持ち主のまま動き続けてよいかを確かめ、必要なら待機から持ち主になる
+local function check_ownership()
+  local now = os.time()
+  if now - last_ownership_check < OWNERSHIP_CHECK_INTERVAL then return end
+  last_ownership_check = now
+  if standby then
+    if not lock_held_by_other(now) then claim_lock(now, "Previous server stopped; taking over.") end
+    return
+  end
+  local token = read_lock()
+  if token and token ~= server_token then
+    -- 再起動アクションなどで新しいサーバーに引き継がれたので、こちらは止まる
+    running = false
+    reaper.ShowConsoleMsg("ReaperMCP: a newer server took over " .. ipc_dir .. "; this one stopped.\n")
+  end
+end
 
 local function update_heartbeat()
   local now = os.time()
-  if now - last_heartbeat >= HEARTBEAT_INTERVAL then
-    local f = io.open(lock_file, "w")
-    if f then f:write(tostring(now)); f:close() end
-    last_heartbeat = now
-  end
+  if now - last_heartbeat >= HEARTBEAT_INTERVAL then write_lock(now) end
+end
+
+-- REAPER を閉じたら lock を消し、次の起動ですぐ持ち主になれるようにする
+local function release_lock()
+  if standby or not lock_file then return end
+  local token = read_lock()
+  if token == server_token then os.remove(lock_file) end
+end
+
+-- 再起動アクションをこの REAPER のアクション一覧に登録しておく
+local function register_restart_action()
+  local src = debug and debug.getinfo and debug.getinfo(1, "S").source or ""
+  local dir = src:match("^@(.*)[\\/][^\\/]+$")
+  if not dir then return end
+  local path = dir .. package.config:sub(1, 1) .. "reaper_mcp_restart.lua"
+  local f = io.open(path, "r")
+  if not f then return end
+  f:close()
+  reaper.AddRemoveReaScript(true, 0, path, true)
 end
 
 -- ============================================================
@@ -6204,8 +6300,9 @@ local function process_command()
   end
 end
 
-local function main_loop()
-  if not running then return end
+local function loop_step()
+  check_ownership()
+  if standby or not running then return end
   update_heartbeat()
   -- Failsafe: stop labelling steps for an undo group its caller never closed.
   local expired = undo_group.expire(reaper.time_precise(), UNDO_GROUP_IDLE_SECONDS)
@@ -6213,7 +6310,23 @@ local function main_loop()
     reaper.ShowConsoleMsg("ReaperMCP: undo group '" .. expired .. "' was never closed; stopped labelling.\n")
   end
   process_command()
-  reaper.defer(main_loop)
+end
+
+local last_loop_error, last_loop_error_time = nil, 0
+
+-- どこでエラーが出ても待ち受けを止めない（止まると REAPER を再起動するまで戻らないため）
+local function main_loop()
+  if not running then return end
+  local ok, err = pcall(loop_step)
+  if not ok then
+    local now = os.time()
+    local msg = tostring(err)
+    if msg ~= last_loop_error or now - last_loop_error_time >= 10 then
+      reaper.ShowConsoleMsg("ReaperMCP: main loop error (still running): " .. msg .. "\n")
+      last_loop_error, last_loop_error_time = msg, now
+    end
+  end
+  if running then reaper.defer(main_loop) end
 end
 
 -- ============================================================
@@ -6221,4 +6334,7 @@ end
 -- ============================================================
 
 setup_ipc()
+start_ownership(_G.REAPER_MCP_TAKEOVER == true)
+if reaper.atexit then reaper.atexit(release_lock) end
+pcall(register_restart_action)
 main_loop()

@@ -197,7 +197,7 @@ def test_the_dispatcher_labels_the_step_it_records_and_keeps_the_group_alive():
 
 def test_the_main_loop_expires_an_abandoned_group():
     source = _source()
-    loop = source[source.index("local function main_loop"):]
+    loop = source[source.index("local function loop_step"):]
     loop = loop[: loop.index("\nend\n")]
     assert "undo_group.expire(" in loop
     assert "UNDO_GROUP_IDLE_SECONDS" in source

@@ -31,8 +31,17 @@ def ensure_private_dir(path: str) -> None:
         pass
 
 
+def _resolve_ipc_dir() -> str:
+    explicit = os.environ.get("REAPER_MCP_IPC_DIR", "").strip()
+    if explicit:
+        return explicit
+    instance = os.environ.get("REAPER_MCP_INSTANCE", "").strip()
+    folder = f"reaper_mcp_{instance}" if instance else "reaper_mcp"
+    return os.path.join(tempfile.gettempdir(), folder)
+
+
 class Connection:
-    IPC_DIR = os.path.join(tempfile.gettempdir(), "reaper_mcp")
+    IPC_DIR = _resolve_ipc_dir()
     COMMAND_FILE = os.path.join(IPC_DIR, "command.json")
     RESPONSE_FILE = os.path.join(IPC_DIR, "response.json")
     COMMAND_TMP = os.path.join(IPC_DIR, "command.tmp")
